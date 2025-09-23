@@ -4,9 +4,6 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
-#include <tbb/tbb.h>
-#include <tbb/parallel_for.h>
-#include <tbb/parallel_reduce.h>
 
 // Utility vector types
 struct Vec3i {
@@ -43,76 +40,49 @@ public:
 namespace BLAS3D {
     template<class T>
     void zero(std::vector<T>& x) {
-        // TBB parallelized version
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, x.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    x[i] = T(0);
-                }
-            });
+        std::fill(x.begin(), x.end(), T(0));
     }
     
     template<class T>
     T dot(const std::vector<T>& x, const std::vector<T>& y) {
-        // TBB parallelized version using parallel_reduce
-        return tbb::parallel_reduce(tbb::blocked_range<size_t>(0, x.size()), T(0),
-            [&](const tbb::blocked_range<size_t>& range, T sum) {
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    sum += x[i] * y[i];
-                }
-                return sum;
-            },
-            [](T a, T b) { return a + b; });
+        T sum = T(0);
+        for (size_t i = 0; i < x.size(); ++i) {
+            sum += x[i] * y[i];
+        }
+        return sum;
     }
     
     template<class T>
     T abs_max(const std::vector<T>& x) {
-        // TBB parallelized version using parallel_reduce
-        return tbb::parallel_reduce(tbb::blocked_range<size_t>(0, x.size()), T(0),
-            [&](const tbb::blocked_range<size_t>& range, T max_val) {
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    max_val = std::max(max_val, std::abs(x[i]));
-                }
-                return max_val;
-            },
-            [](T a, T b) { return std::max(a, b); });
+        T max_val = T(0);
+        for (size_t i = 0; i < x.size(); ++i) {
+            max_val = std::max(max_val, std::abs(x[i]));
+        }
+        return max_val;
     }
     
     template<class T>
     T mean(const std::vector<T>& x) {
-        // TBB parallelized version using parallel_reduce
-        T sum = tbb::parallel_reduce(tbb::blocked_range<size_t>(0, x.size()), T(0),
-            [&](const tbb::blocked_range<size_t>& range, T partial_sum) {
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    partial_sum += x[i];
-                }
-                return partial_sum;
-            },
-            [](T a, T b) { return a + b; });
+        T sum = T(0);
+        for (size_t i = 0; i < x.size(); ++i) {
+            sum += x[i];
+        }
         return sum / T(x.size());
     }
     
     template<class T>
     void add_scaled(T alpha, const std::vector<T>& x, std::vector<T>& y) {
-        // TBB parallelized version
         size_t size = std::min(x.size(), y.size());
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, size),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    y[i] += alpha * x[i];
-                }
-            });
+        for (size_t i = 0; i < size; ++i) {
+            y[i] += alpha * x[i];
+        }
     }
     
     template<class T>
     void subtractConst(std::vector<T>& x, T c) {
-        // TBB parallelized version
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, x.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    x[i] -= c;
-                }
-            });
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] -= c;
+        }
     }
 }
 

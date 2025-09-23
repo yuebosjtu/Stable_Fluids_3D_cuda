@@ -5,9 +5,6 @@
 #include <cmath>
 #include <iostream>
 #include <vector>
-#include <tbb/tbb.h>
-#include <tbb/parallel_for.h>
-#include <tbb/blocked_range3d.h>
 
 /**
  * @brief Data aggregation of current and next frame
@@ -644,7 +641,7 @@ void advection_dye_3d(const int N, const int M, const int L,
 }
 
 /**
- * @brief Velocity advection for MAC grid in 3D with proper boundary conditions (TBB parallelized)
+ * @brief Velocity advection for MAC grid in 3D with proper boundary conditions
  */
 template <typename SCALAR>
 void advection_velocity_3d(const int N, const int M, const int L,
@@ -652,8 +649,6 @@ void advection_velocity_3d(const int N, const int M, const int L,
                            const std::vector<SCALAR> &w_vel, std::vector<SCALAR> &new_u_vel, 
                            std::vector<SCALAR> &new_v_vel, std::vector<SCALAR> &new_w_vel, SCALAR dt)
 {
-    // Original serial implementation (commented out)
-    /*
     // Advect u component
     for (int i = 0; i < N + 1; i++)
         for (int j = 0; j < M; j++)
@@ -728,95 +723,6 @@ void advection_velocity_3d(const int N, const int M, const int L,
                     new_w_vel[IXYZ(i, j, k, N, M)] = interpolate_w_3d<SCALAR>(N, M, L, w_vel, back_x, back_y, back_z);
                 }
             }
-    */
-
-    // TBB parallelized implementation
-    // Advect u component using TBB parallel_for
-    tbb::parallel_for(tbb::blocked_range3d<int>(0, N + 1, 0, M, 0, L),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        // Boundary conditions for u component
-                        if (i == 0 || i == N)
-                        {
-                            new_u_vel[IXYZ(i, j, k, N + 1, M)] = 0.0f;  // No-slip at left/right boundaries
-                        }
-                        else
-                        {
-                            SCALAR curr_x = static_cast<SCALAR>(i);
-                            SCALAR curr_y = static_cast<SCALAR>(j) + 0.5f;
-                            SCALAR curr_z = static_cast<SCALAR>(k) + 0.5f;
-                            SCALAR back_x, back_y, back_z;
-                            backtrace_u_3d<SCALAR>(N, M, L, curr_x, curr_y, curr_z, dt, u_vel, v_vel, w_vel, back_x, back_y, back_z);
-                            
-                            back_x = max<SCALAR>(0.0f, min<SCALAR>(static_cast<SCALAR>(N), back_x));
-                            back_y = max<SCALAR>(0.5f, min<SCALAR>(static_cast<SCALAR>(M) - 0.5f, back_y));
-                            back_z = max<SCALAR>(0.5f, min<SCALAR>(static_cast<SCALAR>(L) - 0.5f, back_z));
-                            new_u_vel[IXYZ(i, j, k, N + 1, M)] = interpolate_u_3d<SCALAR>(N, M, L, u_vel, back_x, back_y, back_z);
-                        }
-                    }
-                }
-            }
-        });
-    
-    // Advect v component using TBB parallel_for
-    tbb::parallel_for(tbb::blocked_range3d<int>(0, N, 0, M + 1, 0, L),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        // Boundary conditions for v component
-                        if (j == 0 || j == M)
-                        {
-                            new_v_vel[IXYZ(i, j, k, N, M + 1)] = 0.0f;  // No-slip at top/bottom boundaries
-                        }
-                        else
-                        {
-                            SCALAR curr_x = static_cast<SCALAR>(i) + 0.5f;
-                            SCALAR curr_y = static_cast<SCALAR>(j);
-                            SCALAR curr_z = static_cast<SCALAR>(k) + 0.5f;
-                            SCALAR back_x, back_y, back_z;
-                            backtrace_v_3d<SCALAR>(N, M, L, curr_x, curr_y, curr_z, dt, u_vel, v_vel, w_vel, back_x, back_y, back_z);
-                            
-                            back_x = max<SCALAR>(0.5f, min<SCALAR>(static_cast<SCALAR>(N) - 0.5f, back_x));
-                            back_y = max<SCALAR>(0.0f, min<SCALAR>(static_cast<SCALAR>(M), back_y));
-                            back_z = max<SCALAR>(0.5f, min<SCALAR>(static_cast<SCALAR>(L) - 0.5f, back_z));
-                            new_v_vel[IXYZ(i, j, k, N, M + 1)] = interpolate_v_3d<SCALAR>(N, M, L, v_vel, back_x, back_y, back_z);
-                        }
-                    }
-                }
-            }
-        });
-    
-    // Advect w component using TBB parallel_for
-    tbb::parallel_for(tbb::blocked_range3d<int>(0, N, 0, M, 0, L + 1),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        // Boundary conditions for w component
-                        if (k == 0 || k == L)
-                        {
-                            new_w_vel[IXYZ(i, j, k, N, M)] = 0.0f;  // No-slip at front/back boundaries
-                        }
-                        else
-                        {
-                            SCALAR curr_x = static_cast<SCALAR>(i) + 0.5f;
-                            SCALAR curr_y = static_cast<SCALAR>(j) + 0.5f;
-                            SCALAR curr_z = static_cast<SCALAR>(k);
-                            SCALAR back_x, back_y, back_z;
-                            backtrace_w_3d<SCALAR>(N, M, L, curr_x, curr_y, curr_z, dt, u_vel, v_vel, w_vel, back_x, back_y, back_z);
-                            
-                            back_x = max<SCALAR>(0.5f, min<SCALAR>(static_cast<SCALAR>(N) - 0.5f, back_x));
-                            back_y = max<SCALAR>(0.5f, min<SCALAR>(static_cast<SCALAR>(M) - 0.5f, back_y));
-                            back_z = max<SCALAR>(0.0f, min<SCALAR>(static_cast<SCALAR>(L), back_z));
-                            new_w_vel[IXYZ(i, j, k, N, M)] = interpolate_w_3d<SCALAR>(N, M, L, w_vel, back_x, back_y, back_z);
-                        }
-                    }
-                }
-            }
-        });
 }
 
 /**
@@ -983,8 +889,6 @@ void get_divergence_3d(const int N, const int M, const int L,
                        const std::vector<SCALAR> &u_vel, const std::vector<SCALAR> &v_vel, 
                        const std::vector<SCALAR> &w_vel, std::vector<SCALAR> &divergence)
 {
-    // Original serial implementation (commented out)
-    /*
     for (int k = 0; k < L; ++k) {
         for (int j = 0; j < M; ++j) {
             for (int i = 0; i < N; ++i) {
@@ -998,37 +902,16 @@ void get_divergence_3d(const int N, const int M, const int L,
             }
         }
     }
-    */
-
-    // TBB parallelized implementation
-    tbb::parallel_for(tbb::blocked_range3d<int>(0, N, 0, M, 0, L),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        int idx = IXYZ(i, j, k, N, M);
-                        
-                        SCALAR du_dx = u_vel[IXYZ(i + 1, j, k, N + 1, M)] - u_vel[IXYZ(i, j, k, N + 1, M)];
-                        SCALAR dv_dy = v_vel[IXYZ(i, j + 1, k, N, M + 1)] - v_vel[IXYZ(i, j, k, N, M + 1)];
-                        SCALAR dw_dz = w_vel[IXYZ(i, j, k + 1, N, M)] - w_vel[IXYZ(i, j, k, N, M)];
-                        
-                        divergence[idx] = du_dx + dv_dy + dw_dz;
-                    }
-                }
-            }
-        });
 }
 
  /**
- * @brief Apply pressure gradient to velocity field for MAC grid in 3D (TBB parallelized)
+ * @brief Apply pressure gradient to velocity field for MAC grid in 3D
  */
 template <typename SCALAR>
 void subtract_gradient_3d(const int N, const int M, const int L, 
                           std::vector<SCALAR> &u_vel, std::vector<SCALAR> &v_vel, 
                           std::vector<SCALAR> &w_vel, const std::vector<SCALAR> &pressure)
 {
-    // Original serial implementation (commented out)
-    /*
     // Update u component
     for (int k = 0; k < L; ++k) {
         for (int j = 0; j < M; ++j) {
@@ -1058,52 +941,11 @@ void subtract_gradient_3d(const int N, const int M, const int L,
             }
         }
     }
-    */
-
-    // TBB parallelized implementation
-    // Update u component
-    tbb::parallel_for(tbb::blocked_range3d<int>(1, N, 0, M, 0, L),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        int idx = IXYZ(i, j, k, N + 1, M);
-                        u_vel[idx] -= (pressure[IXYZ(i, j, k, N, M)] - pressure[IXYZ(i - 1, j, k, N, M)]);
-                    }
-                }
-            }
-        });
-    
-    // Update v component
-    tbb::parallel_for(tbb::blocked_range3d<int>(0, N, 1, M, 0, L),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        int idx = IXYZ(i, j, k, N, M + 1);
-                        v_vel[idx] -= (pressure[IXYZ(i, j, k, N, M)] - pressure[IXYZ(i, j - 1, k, N, M)]);
-                    }
-                }
-            }
-        });
-    
-    // Update w component
-    tbb::parallel_for(tbb::blocked_range3d<int>(0, N, 0, M, 1, L),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        int idx = IXYZ(i, j, k, N, M);
-                        w_vel[idx] -= (pressure[IXYZ(i, j, k, N, M)] - pressure[IXYZ(i, j, k - 1, N, M)]);
-                    }
-                }
-            }
-        });
 }
 
 
 /**
- * @brief Apply dissipation to scalar field in 3D (TBB parallelized)
+ * @brief Apply dissipation to scalar field in 3D
  */
 template <typename SCALAR>
 void dissipate_3d(const int N, const int M, const int L, std::vector<SCALAR> &field, 
@@ -1111,8 +953,6 @@ void dissipate_3d(const int N, const int M, const int L, std::vector<SCALAR> &fi
 {
     SCALAR factor = SCALAR(1) / (SCALAR(1) + dt * dissipation_rate);
     
-    // Original serial implementation (commented out)
-    /*
     for (int k = 0; k < L; ++k) {
         for (int j = 0; j < M; ++j) {
             for (int i = 0; i < N; ++i) {
@@ -1121,20 +961,6 @@ void dissipate_3d(const int N, const int M, const int L, std::vector<SCALAR> &fi
             }
         }
     }
-    */
-
-    // TBB parallelized implementation
-    tbb::parallel_for(tbb::blocked_range3d<int>(0, N, 0, M, 0, L),
-        [&](const tbb::blocked_range3d<int>& range) {
-            for (int i = range.pages().begin(); i != range.pages().end(); ++i) {
-                for (int j = range.rows().begin(); j != range.rows().end(); ++j) {
-                    for (int k = range.cols().begin(); k != range.cols().end(); ++k) {
-                        int idx = IXYZ(i, j, k, N, M);
-                        field[idx] *= factor;
-                    }
-                }
-            }
-        });
 }
 
 #endif // STABLE_FLUID_3D_H

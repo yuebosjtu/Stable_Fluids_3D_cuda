@@ -8,20 +8,16 @@
 
 FluidSimulator3D::FluidSimulator3D(const SimulationParams& params)
     : params_(params), current_time_(0.0f), save_frame_(0), current_frame_(0), 
-      poisson_matrix_(nullptr), amg_initialized_(false)
+      poisson_matrix_(nullptr), amg_initialized_(false), cuda_initialized_(false),
+      d_u_field_(nullptr), d_u_temp_(nullptr), d_v_field_(nullptr), d_v_temp_(nullptr),
+      d_w_field_(nullptr), d_w_temp_(nullptr), d_pressure_field_(nullptr), d_pressure_temp_(nullptr),
+      d_dye_field_(nullptr), d_dye_temp_(nullptr), d_divergence_field_(nullptr)
 {
     InitializeFields();
 }
 
 FluidSimulator3D::~FluidSimulator3D()
-{
-    if (velocity_file_.is_open())
-        velocity_file_.close();
-    if (pressure_file_.is_open())
-        pressure_file_.close();
-    if (dye_file_.is_open())
-        dye_file_.close();
-    
+{    
     delete u_pair_;
     delete v_pair_;
     delete w_pair_;
@@ -35,6 +31,9 @@ FluidSimulator3D::~FluidSimulator3D()
         delete matrix;
     for (auto* matrix : P_L_)
         delete matrix;
+    
+    // Free CUDA memory
+    FreeCUDA();
 }
 
 void FluidSimulator3D::InitializeFields(const std::vector<float>* initial_u_field,
@@ -135,8 +134,61 @@ void FluidSimulator3D::InitializeFields(const std::vector<float>* initial_u_fiel
     divergence_field_.resize(p_total_cells, 0.0f);
 }
 
-void FluidSimulator3D::Initialize(const std::string& output_dir,
-                                 const std::string& image_dir,
+void FluidSimulator3D::InitializeCUDA()
+{
+    if (cuda_initialized_) return;
+    
+    std::cout << "Initializing CUDA..." << std::endl;
+    
+    // Allocate GPU memory
+    cuda_allocate_memory(&d_u_field_, &d_v_field_, &d_w_field_,
+                        &d_u_temp_, &d_v_temp_, &d_w_temp_,
+                        &d_pressure_field_, &d_pressure_temp_,
+                        &d_dye_field_, &d_dye_temp_,
+                        &d_divergence_field_,
+                        params_.width, params_.height, params_.depth);
+    
+    // Copy initial data to GPU
+    CopyToGPU();
+    
+    cuda_initialized_ = true;
+    std::cout << "CUDA initialization complete." << std::endl;
+}
+
+void FluidSimulator3D::FreeCUDA()
+{
+    if (!cuda_initialized_) return;
+    
+    cuda_free_memory(d_u_field_, d_v_field_, d_w_field_,
+                    d_u_temp_, d_v_temp_, d_w_temp_,
+                    d_pressure_field_, d_pressure_temp_,
+                    d_dye_field_, d_dye_temp_,
+                    d_divergence_field_);
+    
+    cuda_initialized_ = false;
+}
+
+void FluidSimulator3D::CopyToGPU()
+{
+    if (!cuda_initialized_) return;
+    
+    cuda_copy_to_device(u_field_, v_field_, w_field_, pressure_field_, dye_field_,
+                       d_u_field_, d_v_field_, d_w_field_,
+                       d_pressure_field_, d_dye_field_,
+                       params_.width, params_.height, params_.depth);
+}
+
+void FluidSimulator3D::CopyFromGPU()
+{
+    if (!cuda_initialized_) return;
+    
+    cuda_copy_to_host(u_field_, v_field_, w_field_, pressure_field_, dye_field_,
+                     d_u_field_, d_v_field_, d_w_field_,
+                     d_pressure_field_, d_dye_field_,
+                     params_.width, params_.height, params_.depth);
+}
+
+void FluidSimulator3D::Initialize(const std::string& image_dir,
                                 const std::vector<float>* initial_u_field,
                                 const std::vector<float>* initial_v_field,
                                 const std::vector<float>* initial_w_field,
@@ -144,54 +196,105 @@ void FluidSimulator3D::Initialize(const std::string& output_dir,
 {
     InitializeFields(initial_u_field, initial_v_field, initial_w_field, initial_dye_field);
     
+    // Initialize CUDA
+    InitializeCUDA();
+    
     // Create output directory
-    _mkdir(output_dir.c_str());
     _mkdir(image_dir.c_str());
-    std::cout << "Output directory: " << output_dir << std::endl;
     std::cout << "Image directory: " << image_dir << std::endl;
-    
-    // Open output files
-    velocity_file_.open((output_dir + "/velocity_data.txt").c_str());
-    pressure_file_.open((output_dir + "/pressure_data.txt").c_str());
-    dye_file_.open((output_dir + "/dye_data.txt").c_str());
-    
-    // Write headers
-    velocity_file_ << "# Velocity field data: frame time x y z vel_x vel_y vel_z" << std::endl;
-    pressure_file_ << "# Pressure field data: frame time x y z pressure" << std::endl;
-    dye_file_ << "# Dye field data: frame time x y z dye_concentration" << std::endl;
     
     std::cout << "Grid size: " << params_.width << "x" << params_.height << "x" << params_.depth << std::endl;
     std::cout << "Time step: " << params_.dt << "s" << std::endl;
     std::cout << "Total time: " << params_.total_time << "s" << std::endl;
-    std::cout << "Output directory: " << output_dir << std::endl;
+    std::cout << "CUDA initialized successfully" << std::endl;
 }
 
 void FluidSimulator3D::Step(const std::string& image_dir)
 {
-    // 1. Apply external forces (gravity, user input, etc.)
-    ApplyForces();
+    // Copy current data to GPU
+    CopyToGPU();
+    
+    // 1. Apply external forces
+    cuda_apply_forces(d_v_field_, params_.dt, params_.enable_gravity,
+                     params_.width, params_.height, params_.depth);
+    
+    // 1.5. Apply vorticity confinement forces
+    if (params_.enable_vorticity_confinement) {
+        float h = 1.0f; // Grid spacing (assuming unit grid spacing)
+        cuda_apply_vorticity_confinement(d_u_field_, d_v_field_, d_w_field_,
+                                        d_u_temp_, d_v_temp_, d_w_temp_,
+                                        params_.dt, params_.vorticity_epsilon, h,
+                                        params_.width, params_.height, params_.depth);
+    }
     
     // 2. Advect velocity field
-    AdvectVelocity(params_.advect_method_);
+    if (params_.advect_method_ == AdvectMethod::MacCormack) {
+        cuda_advect_maccormack_velocity(d_u_field_, d_v_field_, d_w_field_,
+                                       d_u_temp_, d_v_temp_, d_w_temp_,
+                                       params_.dt, params_.width, params_.height, params_.depth);
+    } else {
+        cuda_advect_velocity(d_u_field_, d_v_field_, d_w_field_,
+                            d_u_temp_, d_v_temp_, d_w_temp_,
+                            params_.dt, params_.width, params_.height, params_.depth);
+    }
+    
+    // Swap velocity buffers
+    float* temp;
+    temp = d_u_field_; d_u_field_ = d_u_temp_; d_u_temp_ = temp;
+    temp = d_v_field_; d_v_field_ = d_v_temp_; d_v_temp_ = temp;
+    temp = d_w_field_; d_w_field_ = d_w_temp_; d_w_temp_ = temp;
+    
     std::cout << "Velocity field advected." << std::endl;
 
     // 3. Diffuse velocity field (viscosity)
-    DiffuseVelocity();
+    cuda_diffuse_velocity(d_u_field_, d_v_field_, d_w_field_,
+                         d_u_temp_, d_v_temp_, d_w_temp_,
+                         params_.viscosity, params_.dt, 20,
+                         params_.width, params_.height, params_.depth);
+    
+    // Swap velocity buffers after diffusion
+    temp = d_u_field_; d_u_field_ = d_u_temp_; d_u_temp_ = temp;
+    temp = d_v_field_; d_v_field_ = d_v_temp_; d_v_temp_ = temp;
+    temp = d_w_field_; d_w_field_ = d_w_temp_; d_w_temp_ = temp;
+    
     std::cout << "Velocity field diffused." << std::endl;
 
-    // 4. Project - Solve pressure to ensure incompressibility
-    SolvePressure();
+    // 4. Project - Solve pressure to ensure incompressibility using CUDA CG solver
+    cuda_compute_divergence(d_u_field_, d_v_field_, d_w_field_, d_divergence_field_,
+                           params_.width, params_.height, params_.depth);
+    
+    // Use CUDA CG solver
+    cuda_solve_pressure(d_pressure_field_, d_pressure_temp_, d_divergence_field_,
+                       params_.pressure_iterations, params_.width, params_.height, params_.depth);
+    
+    cuda_apply_pressure_gradient(d_u_field_, d_v_field_, d_w_field_, d_pressure_field_,
+                                params_.width, params_.height, params_.depth);
+    
     std::cout << "Pressure field solved." << std::endl;
     
-    // Advect and diffuse dye field
-    AdvectDye();
+
+    cuda_advect_dye(d_dye_field_, d_dye_temp_, d_u_field_, d_v_field_, d_w_field_,
+                       params_.dt, params_.width, params_.height, params_.depth);
+    
+    
+    // Swap dye buffers
+    temp = d_dye_field_; d_dye_field_ = d_dye_temp_; d_dye_temp_ = temp;
     
     // Apply dissipation to dye field
-    DissipateDye();
+    cuda_dissipate_dye(d_dye_field_, params_.dissipation, params_.dt,
+                      params_.width, params_.height, params_.depth);
     
     // 5. Apply boundary conditions and inside source constraints
-    ApplyBoundaryConditions();
-    ApplyInsideSource();
+    cuda_apply_boundary_conditions(d_u_field_, d_v_field_, d_w_field_,
+                                  params_.width, params_.height, params_.depth);
+    
+    cuda_apply_inside_source(d_u_field_, d_v_field_, d_w_field_, d_dye_field_,
+                            params_.source_center_x, params_.source_center_y, params_.source_center_z,
+                            params_.source_radius, params_.source_velocity_x, params_.source_velocity_y, params_.source_velocity_z,
+                            params_.width, params_.height, params_.depth);
+    
+    // Copy results back to CPU
+    CopyFromGPU();
     
     // Update time and frame
     current_time_ += params_.dt;
@@ -363,14 +466,7 @@ void FluidSimulator3D::DissipateDye()
 
 void FluidSimulator3D::SaveFrameData(const std::string& image_dir)
 {
-    if (!velocity_file_.is_open() || !pressure_file_.is_open() || !dye_file_.is_open())
-        return;
-
     const std::vector<Vector3f>& velocity_field = GetVelocityField();
-    const std::vector<float>& pressure_field = pressure_pair_->cur;
-    const std::vector<float>& dye_field = dye_pair_->cur;
-    
-    // TODO: save data to file
     
     SaveVelocityFieldImage(image_dir, velocity_field, current_frame_);
     
@@ -490,6 +586,135 @@ void FluidSimulator3D::ApplyInsideSource()
 }
 
 
+// void FluidSimulator3D::SaveVelocityFieldImage(const std::string& image_dir, const std::vector<Vector3f>& velocity_field, int current_frame)
+// {
+//     using namespace Mfree;
+//     // 可视化xy、xz、yz三个截面
+//     // 1. xy平面（z = depth / 2）
+//     int z_xy = params_.depth / 2;
+//     std::vector<float> rgb_xy(params_.width * params_.height * 3);
+//     ColorRamp color_ramp;
+//     float max_v_xy = 0.0f;
+//     for (int j = 0; j < params_.height; ++j) {
+//         for (int i = 0; i < params_.width; ++i) {
+//             int idx = IXYZ(i, j, z_xy, params_.width, params_.height);
+//             float vx = velocity_field[idx](0);
+//             float vy = velocity_field[idx](1);
+//             float mag = std::sqrt(vx * vx + vy * vy);
+//             max_v_xy = std::max(max_v_xy, mag);
+//         }
+//     }
+//     if (max_v_xy < 1e-6f) max_v_xy = 1.0f;
+//     for (int j = 0; j < params_.height; ++j) {
+//         for (int i = 0; i < params_.width; ++i) {
+//             int idx = IXYZ(i, j, z_xy, params_.width, params_.height);
+//             int rgb_id = ((params_.height - 1 - j) * params_.width + i) * 3;
+//             float vx = velocity_field[idx](0);
+//             float vy = velocity_field[idx](1);
+//             float mag = std::sqrt(vx * vx + vy * vy) / max_v_xy;
+//             vec3 color(0, 0, 0);
+//             color_ramp.set_GLcolor(mag, COLOR_JET, color, false);
+//             rgb_xy[rgb_id] = color.x;
+//             rgb_xy[rgb_id + 1] = color.y;
+//             rgb_xy[rgb_id + 2] = color.z;
+//         }
+//     }
+//     std::string dir_xy = image_dir + "/xy_slice";
+//     _mkdir(dir_xy.c_str());
+//     char filename_xy[512];
+//     sprintf(filename_xy, "%s/velocity_xy_frame_%05d.ppm", dir_xy.c_str(), current_frame);
+//     std::ofstream ppm_xy(filename_xy, std::ios::out | std::ios::binary);
+//     if (ppm_xy.is_open()) {
+//         ppm_xy << "P6\n" << params_.width << " " << params_.height << "\n255\n";
+//         for (int i = 0; i < params_.width * params_.height * 3; ++i) {
+//             ppm_xy << (unsigned char)(rgb_xy[i] * 255);
+//         }
+//         ppm_xy.close();
+//     }
+
+//     // 2. xz平面（y = height / 2）
+//     int y_xz = params_.height / 2;
+//     std::vector<float> rgb_xz(params_.width * params_.depth * 3);
+//     float max_v_xz = 0.0f;
+//     for (int k = 0; k < params_.depth; ++k) {
+//         for (int i = 0; i < params_.width; ++i) {
+//             int idx = IXYZ(i, y_xz, k, params_.width, params_.height);
+//             float vx = velocity_field[idx](0);
+//             float vz = velocity_field[idx](2);
+//             float mag = std::sqrt(vx * vx + vz * vz);
+//             max_v_xz = std::max(max_v_xz, mag);
+//         }
+//     }
+//     if (max_v_xz < 1e-6f) max_v_xz = 1.0f;
+//     for (int k = 0; k < params_.depth; ++k) {
+//         for (int i = 0; i < params_.width; ++i) {
+//             int idx = IXYZ(i, y_xz, k, params_.width, params_.height);
+//             int rgb_id = ((params_.depth - 1 - k) * params_.width + i) * 3;
+//             float vx = velocity_field[idx](0);
+//             float vz = velocity_field[idx](2);
+//             float mag = std::sqrt(vx * vx + vz * vz) / max_v_xz;
+//             vec3 color(0, 0, 0);
+//             color_ramp.set_GLcolor(mag, COLOR_JET, color, false);
+//             rgb_xz[rgb_id] = color.x;
+//             rgb_xz[rgb_id + 1] = color.y;
+//             rgb_xz[rgb_id + 2] = color.z;
+//         }
+//     }
+//     std::string dir_xz = image_dir + "/xz_slice";
+//     _mkdir(dir_xz.c_str());
+//     char filename_xz[512];
+//     sprintf(filename_xz, "%s/velocity_xz_frame_%05d.ppm", dir_xz.c_str(), current_frame);
+//     std::ofstream ppm_xz(filename_xz, std::ios::out | std::ios::binary);
+//     if (ppm_xz.is_open()) {
+//         ppm_xz << "P6\n" << params_.width << " " << params_.depth << "\n255\n";
+//         for (int i = 0; i < params_.width * params_.depth * 3; ++i) {
+//             ppm_xz << (unsigned char)(rgb_xz[i] * 255);
+//         }
+//         ppm_xz.close();
+//     }
+
+//     // 3. yz平面（x = width / 2）
+//     int x_yz = params_.width / 2;
+//     std::vector<float> rgb_yz(params_.height * params_.depth * 3);
+//     float max_v_yz = 0.0f;
+//     for (int k = 0; k < params_.depth; ++k) {
+//         for (int j = 0; j < params_.height; ++j) {
+//             int idx = IXYZ(x_yz, j, k, params_.width, params_.height);
+//             float vy = velocity_field[idx](1);
+//             float vz = velocity_field[idx](2);
+//             float mag = std::sqrt(vy * vy + vz * vz);
+//             max_v_yz = std::max(max_v_yz, mag);
+//         }
+//     }
+//     if (max_v_yz < 1e-6f) max_v_yz = 1.0f;
+//     for (int k = 0; k < params_.depth; ++k) {
+//         for (int j = 0; j < params_.height; ++j) {
+//             int idx = IXYZ(x_yz, j, k, params_.width, params_.height);
+//             int rgb_id = ((params_.depth - 1 - k) * params_.height + j) * 3;
+//             float vy = velocity_field[idx](1);
+//             float vz = velocity_field[idx](2);
+//             float mag = std::sqrt(vy * vy + vz * vz) / max_v_yz;
+//             vec3 color(0, 0, 0);
+//             color_ramp.set_GLcolor(mag, COLOR_JET, color, false);
+//             rgb_yz[rgb_id] = color.x;
+//             rgb_yz[rgb_id + 1] = color.y;
+//             rgb_yz[rgb_id + 2] = color.z;
+//         }
+//     }
+//     std::string dir_yz = image_dir + "/yz_slice";
+//     _mkdir(dir_yz.c_str());
+//     char filename_yz[512];
+//     sprintf(filename_yz, "%s/velocity_yz_frame_%05d.ppm", dir_yz.c_str(), current_frame);
+//     std::ofstream ppm_yz(filename_yz, std::ios::out | std::ios::binary);
+//     if (ppm_yz.is_open()) {
+//         ppm_yz << "P6\n" << params_.height << " " << params_.depth << "\n255\n";
+//         for (int i = 0; i < params_.height * params_.depth * 3; ++i) {
+//             ppm_yz << (unsigned char)(rgb_yz[i] * 255);
+//         }
+//         ppm_yz.close();
+//     }
+// }
+
 void FluidSimulator3D::SaveVelocityFieldImage(const std::string& image_dir, const std::vector<Vector3f>& velocity_field, int current_frame)
 {
     using namespace Mfree;
@@ -498,24 +723,26 @@ void FluidSimulator3D::SaveVelocityFieldImage(const std::string& image_dir, cons
     int z_xy = params_.depth / 2;
     std::vector<float> rgb_xy(params_.width * params_.height * 3);
     ColorRamp color_ramp;
-    float max_v_xy = 0.0f;
-    for (int j = 0; j < params_.height; ++j) {
-        for (int i = 0; i < params_.width; ++i) {
-            int idx = IXYZ(i, j, z_xy, params_.width, params_.height);
-            float vx = velocity_field[idx](0);
-            float vy = velocity_field[idx](1);
-            float mag = std::sqrt(vx * vx + vy * vy);
-            max_v_xy = std::max(max_v_xy, mag);
-        }
-    }
-    if (max_v_xy < 1e-6f) max_v_xy = 1.0f;
+    float max_V= 2.f;
+    // float max_v_xy = 0.0f;
+    // for (int j = 0; j < params_.height; ++j) {
+    //     for (int i = 0; i < params_.width; ++i) {
+    //         int idx = IXYZ(i, j, z_xy, params_.width, params_.height);
+    //         float vx = velocity_field[idx](0);
+    //         float vy = velocity_field[idx](1);
+    //         float mag = std::sqrt(vx * vx + vy * vy);
+    //         max_v_xy = std::max(max_v_xy, mag);
+    //     }
+    // }
+    // if (max_v_xy < 1e-6f) max_v_xy = 1.0f;
     for (int j = 0; j < params_.height; ++j) {
         for (int i = 0; i < params_.width; ++i) {
             int idx = IXYZ(i, j, z_xy, params_.width, params_.height);
             int rgb_id = ((params_.height - 1 - j) * params_.width + i) * 3;
             float vx = velocity_field[idx](0);
             float vy = velocity_field[idx](1);
-            float mag = std::sqrt(vx * vx + vy * vy) / max_v_xy;
+            float vz = velocity_field[idx](2);
+            float mag = std::sqrt(vx * vx + vy * vy+ vz * vz) / max_V;
             vec3 color(0, 0, 0);
             color_ramp.set_GLcolor(mag, COLOR_JET, color, false);
             rgb_xy[rgb_id] = color.x;
@@ -539,24 +766,24 @@ void FluidSimulator3D::SaveVelocityFieldImage(const std::string& image_dir, cons
     // 2. xz平面（y = height / 2）
     int y_xz = params_.height / 2;
     std::vector<float> rgb_xz(params_.width * params_.depth * 3);
-    float max_v_xz = 0.0f;
-    for (int k = 0; k < params_.depth; ++k) {
-        for (int i = 0; i < params_.width; ++i) {
-            int idx = IXYZ(i, y_xz, k, params_.width, params_.height);
-            float vx = velocity_field[idx](0);
-            float vz = velocity_field[idx](2);
-            float mag = std::sqrt(vx * vx + vz * vz);
-            max_v_xz = std::max(max_v_xz, mag);
-        }
-    }
-    if (max_v_xz < 1e-6f) max_v_xz = 1.0f;
+    // float max_v_xz = 0.0f;
+    // for (int k = 0; k < params_.depth; ++k) {
+    //     for (int i = 0; i < params_.width; ++i) {
+    //         int idx = IXYZ(i, y_xz, k, params_.width, params_.height);
+    //         float vx = velocity_field[idx](0);
+    //         float vz = velocity_field[idx](2);
+    //         float mag = std::sqrt(vx * vx + vz * vz);
+    //         max_v_xz = std::max(max_v_xz, mag);
+    //     }
+    // }
+    // if (max_v_xz < 1e-6f) max_v_xz = 1.0f;
     for (int k = 0; k < params_.depth; ++k) {
         for (int i = 0; i < params_.width; ++i) {
             int idx = IXYZ(i, y_xz, k, params_.width, params_.height);
             int rgb_id = ((params_.depth - 1 - k) * params_.width + i) * 3;
             float vx = velocity_field[idx](0);
             float vz = velocity_field[idx](2);
-            float mag = std::sqrt(vx * vx + vz * vz) / max_v_xz;
+            float mag = std::sqrt(vx * vx + vz * vz) / max_V;
             vec3 color(0, 0, 0);
             color_ramp.set_GLcolor(mag, COLOR_JET, color, false);
             rgb_xz[rgb_id] = color.x;
@@ -580,24 +807,24 @@ void FluidSimulator3D::SaveVelocityFieldImage(const std::string& image_dir, cons
     // 3. yz平面（x = width / 2）
     int x_yz = params_.width / 2;
     std::vector<float> rgb_yz(params_.height * params_.depth * 3);
-    float max_v_yz = 0.0f;
-    for (int k = 0; k < params_.depth; ++k) {
-        for (int j = 0; j < params_.height; ++j) {
-            int idx = IXYZ(x_yz, j, k, params_.width, params_.height);
-            float vy = velocity_field[idx](1);
-            float vz = velocity_field[idx](2);
-            float mag = std::sqrt(vy * vy + vz * vz);
-            max_v_yz = std::max(max_v_yz, mag);
-        }
-    }
-    if (max_v_yz < 1e-6f) max_v_yz = 1.0f;
+    // float max_v_yz = 0.0f;
+    // for (int k = 0; k < params_.depth; ++k) {
+    //     for (int j = 0; j < params_.height; ++j) {
+    //         int idx = IXYZ(x_yz, j, k, params_.width, params_.height);
+    //         float vy = velocity_field[idx](1);
+    //         float vz = velocity_field[idx](2);
+    //         float mag = std::sqrt(vy * vy + vz * vz);
+    //         max_v_yz = std::max(max_v_yz, mag);
+    //     }
+    // }
+    // if (max_v_yz < 1e-6f) max_v_yz = 1.0f;
     for (int k = 0; k < params_.depth; ++k) {
         for (int j = 0; j < params_.height; ++j) {
             int idx = IXYZ(x_yz, j, k, params_.width, params_.height);
             int rgb_id = ((params_.depth - 1 - k) * params_.height + j) * 3;
             float vy = velocity_field[idx](1);
             float vz = velocity_field[idx](2);
-            float mag = std::sqrt(vy * vy + vz * vz) / max_v_yz;
+            float mag = std::sqrt(vy * vy + vz * vz) / max_V;
             vec3 color(0, 0, 0);
             color_ramp.set_GLcolor(mag, COLOR_JET, color, false);
             rgb_yz[rgb_id] = color.x;

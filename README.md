@@ -1,60 +1,24 @@
-# Stam-Stable-Fluids
+# Stable Fluids
 
-An implementation of 3D version stable fluids simulation (refer to Stam's paper in 1999) by cuda
+An implementation of 3D version stable fluids simulation (refer to Stam's paper in 1999) by cuda.
 
 ## Command Line Builds
 ```bash
 mkdir build
+
 cd build
-cmake ..
+
+# cmake ..
+
+$env:NVCC_APPEND_FLAGS="--allow-unsupported-compiler"
+
+cmake .. -DCMAKE_CUDA_COMPILER="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.1/bin/nvcc.exe"
+
 cmake --build . --config Release
+
 cd ..
+
 .\main.exe
-```
-
-## Visualize by python scripts
-Ensure that the following Python packages are installed:
-
-```bash
-pip install numpy matplotlib
-```
-
-### Basic Usage
-
-```bash
-# Visualize a single frame (default frame 0)
-python visualize.py --mode frame
-
-# Visualize a specific frame
-python visualize.py --mode frame --frame 100
-
-# Create dye concentration animation
-python visualize.py --mode animation --field dye
-
-# Create velocity field animation
-python visualize.py --mode animation --field velocity
-
-# Create pressure field animation
-python visualize.py --mode animation --field pressure
-
-# Display simulation statistics
-python visualize.py --mode stats
-```
-
-### Advanced Options
-
-```bash
-# Specify data directory
-python visualize.py --data-dir "custom_output" --mode frame
-
-# Save image to file
-python visualize.py --mode frame --frame 50 --save "frame_50.png"
-
-# Save animation to GIF file
-python visualize.py --mode animation --field dye --save "dye_animation.gif" --fps 20
-
-# Limit animation frames (improve performance)
-python visualize.py --mode animation --field velocity --max-frames 100
 ```
 
 ## Generate Video by python scripts
@@ -68,3 +32,12 @@ pip install opencv-python natsort
 ```bash
 python generate_video.py --input velocity_field --output velocity.mp4 --fps 15 --ext ppm
 ```
+
+## Complement: Vorticity Confinement
+The first step in generating the small scale detail is to identify where it comes from. In incompressible flow, the vorticity
+
+$\boldsymbol{\omega} = \nabla \times \mathbf{u}$
+
+$\mathbf{N} = \frac{\boldsymbol{\eta}}{|\boldsymbol{\eta}|} \quad (\boldsymbol{\eta} = \nabla |\boldsymbol{\omega}|)$
+
+$\mathbf{f}_{\text{conf}} = \epsilon h (\mathbf{N} \times \boldsymbol{\omega})$

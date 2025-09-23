@@ -3,6 +3,7 @@
 
 #include "stable_fluid.h"
 #include "amg_solver.h"
+#include "fluid_simulator_cuda.h"
 #include <Eigen/Dense>
 #include <string>
 #include <fstream>
@@ -35,6 +36,8 @@ public:
         int pressure_iterations;      // Gauss-Seidel iterations for pressure
         float total_time;             // Total simulation time
         bool enable_gravity;          // Enable gravity
+        bool enable_vorticity_confinement;  // Enable vorticity confinement
+        float vorticity_epsilon;      // Vorticity confinement strength
         
         // Spherical source parameters
         float source_center_x;        // Sphere center x coordinate
@@ -52,6 +55,7 @@ public:
         SimulationParams() : 
             width(32), height(32), depth(32), dt(0.016f), viscosity(0.0001f), diffusion(0.0001f),
             dissipation(0.001f), pressure_iterations(80), total_time(10.0f), enable_gravity(true),
+            enable_vorticity_confinement(true), vorticity_epsilon(0.1f),
             source_center_x(16.0f), source_center_y(8.0f), source_center_z(16.0f), 
             source_radius(4.0f), source_velocity_y(5.0f), source_velocity_x(0.0f), source_velocity_z(0.0f),
             advect_method_(AdvectMethod::SemiLagrange) {}
@@ -64,7 +68,7 @@ private:
     int save_frame_;
     int current_frame_;
     
-    // Velocity components fields (MAC grid)
+    // Velocity components fields (MAC grid) - Host memory
     std::vector<float> u_field_;     // Size: (width+1) x height x depth
     std::vector<float> u_temp_;
     std::vector<float> v_field_;     // Size: width x (height+1) x depth
@@ -72,12 +76,25 @@ private:
     std::vector<float> w_field_;     // Size: width x height x (depth+1)
     std::vector<float> w_temp_;
 
-    // Scalar fields stored at cell centers 
+    // Scalar fields stored at cell centers - Host memory
     std::vector<float> pressure_field_;    // Size: width x height x depth
     std::vector<float> pressure_temp_;
     std::vector<float> dye_field_;         // Size: width x height x depth
     std::vector<float> dye_temp_;
     std::vector<float> divergence_field_;  // Size: width x height x depth
+    
+    // Device memory pointers for CUDA
+    float* d_u_field_;
+    float* d_u_temp_;
+    float* d_v_field_;
+    float* d_v_temp_;
+    float* d_w_field_;
+    float* d_w_temp_;
+    float* d_pressure_field_;
+    float* d_pressure_temp_;
+    float* d_dye_field_;
+    float* d_dye_temp_;
+    float* d_divergence_field_;
     
     // TexPair wrappers for easy swapping
     TexPair<std::vector<float> >* u_pair_;
@@ -93,11 +110,7 @@ private:
     std::vector<FixedSparseMatrix3D<float>*> P_L_;
     std::vector<Vec3i> S_L_;
     bool amg_initialized_;
-    
-    // Output files for saving data
-    std::ofstream velocity_file_;
-    std::ofstream pressure_file_;
-    std::ofstream dye_file_;
+    bool cuda_initialized_;
 
 public:
     explicit FluidSimulator3D(const SimulationParams& params = SimulationParams());
@@ -106,14 +119,12 @@ public:
     
     /**
      * @brief Initialize the simulation
-     * @param output_dir Directory to save output files
      * @param initial_u_field Optional initial u velocity field (size: (width+1) x height x depth)
      * @param initial_v_field Optional initial v velocity field (size: width x (height+1) x depth)
      * @param initial_w_field Optional initial w velocity field (size: width x height x (depth+1))
      * @param initial_dye_field Optional initial dye field (size: width x height x depth)
      */
-    void Initialize(const std::string& output_dir = "output",
-                    const std::string& image_dir = "image_file",
+    void Initialize(const std::string& image_dir = "image_file",
                    const std::vector<float>* initial_u_field = nullptr,
                    const std::vector<float>* initial_v_field = nullptr,
                    const std::vector<float>* initial_w_field = nullptr,
@@ -214,6 +225,26 @@ private:
      * @brief Apply external forces (gravity, user input, etc.)
      */
     void ApplyForces();
+    
+    /**
+     * @brief Initialize CUDA memory and copy data to GPU
+     */
+    void InitializeCUDA();
+    
+    /**
+     * @brief Free CUDA memory
+     */
+    void FreeCUDA();
+    
+    /**
+     * @brief Copy data from GPU to CPU
+     */
+    void CopyFromGPU();
+    
+    /**
+     * @brief Copy data from CPU to GPU
+     */
+    void CopyToGPU();
     
     /**
      * @brief Initialize AMG solver for pressure solve
